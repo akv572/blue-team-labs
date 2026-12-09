@@ -1,0 +1,192 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Lightweight AWS security automation: quarantine public S3 buckets and
+  alert on IAM privilege escalation, wired through EventBridge and
+  CloudTrail events.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives security alerts.
+  CodeBucket:
+    Type: String
+    Description: S3 bucket holding the Lambda deployment zip.
+  CodeKey:
+    Type: String
+    Default: aws-security-automation.zip
+    Description: S3 key of the deployment zip (contains the src/ folder).
+  DryRun:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      When true, the S3 guardian alerts without changing buckets.
+      Start in dry run, review alerts, then set to false.
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: security-automation-alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---------------------------------------------------------------- S3 guard
+  S3QuarantineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: s3-guardian
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketPolicy
+                  - s3:GetBucketAcl
+                  - s3:PutBucketPolicy
+                  - s3:PutPublicAccessBlock
+                  - s3:PutBucketTagging
+                Resource: "arn:aws:s3:::*"
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "arn:aws:logs:*:*:*"
+
+  S3QuarantineFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: s3-public-access-guardian
+      Runtime: python3.12
+      Handler: src.s3_quarantine.lambda_handler
+      Role: !GetAtt S3QuarantineRole.Arn
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Timeout: 60
+      Environment:
+        Variables:
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+          DRY_RUN: !Ref DryRun
+
+  S3ExposureRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: s3-exposure-events
+      EventPattern:
+        source: ["aws.s3"]
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          eventSource: ["s3.amazonaws.com"]
+          eventName:
+            - PutBucketPolicy
+            - PutBucketAcl
+            - DeletePublicAccessBlock
+      Targets:
+        - Id: S3QuarantineTarget
+          Arn: !GetAtt S3QuarantineFunction.Arn
+
+  S3QuarantinePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref S3QuarantineFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3ExposureRule.Arn
+
+  # ---------------------------------------------------------------- IAM watch
+  IamWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: iam-watch
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                Resource: "arn:aws:iam::*:policy/*"
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "arn:aws:logs:*:*:*"
+
+  IamWatchFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: iam-privilege-escalation-watch
+      Runtime: python3.12
+      Handler: src.iam_watch.lambda_handler
+      Role: !GetAtt IamWatchRole.Arn
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Timeout: 60
+      Environment:
+        Variables:
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+
+  IamChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: iam-privilege-change-events
+      EventPattern:
+        source: ["aws.iam"]
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          eventSource: ["iam.amazonaws.com"]
+          eventName:
+            - AttachUserPolicy
+            - AttachRolePolicy
+            - PutUserPolicy
+            - PutRolePolicy
+            - CreatePolicyVersion
+            - AddUserToGroup
+      Targets:
+        - Id: IamWatchTarget
+          Arn: !GetAtt IamWatchFunction.Arn
+
+  IamWatchPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IamWatchFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt IamChangeRule.Arn
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  S3GuardianFunction:
+    Value: !Ref S3QuarantineFunction
+  IamWatchFunction:
+    Value: !Ref IamWatchFunction
